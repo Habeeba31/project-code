@@ -1,0 +1,171 @@
+import os
+import re
+import io
+from flask import Flask, request, render_template_string, redirect, url_for
+from werkzeug.utils import secure_filename
+from typing import List, Tuple, Dict
+import numpy as np
+import openai
+from PyPDF2 import PdfReader
+import docx
+
+# ---------- Config ----------
+openai.api_key = os.getenv("OPENAI_API_KEY")  # make sure it's set
+EMBEDDING_MODEL = "text-embedding-3-small"    # change if you have a preferred model
+UPLOAD_FOLDER = "uploads"
+ALLOWED_EXTENSIONS = {"pdf", "docx", "txt"}
+
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+app = Flask(_name_)
+app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
+
+# ---------- Helpers ----------
+def allowed_file(filename: str) -> bool:
+    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def extract_text_from_pdf(path: str) -> str:
+    text_parts = []
+    with open(path, "rb") as f:
+        reader = PdfReader(f)
+        for page in reader.pages:
+            page_text = page.extract_text()
+            if page_text:
+                text_parts.append(page_text)
+    return "\n".join(text_parts)
+
+def extract_text_from_docx(path: str) -> str:
+    doc = docx.Document(path)
+    paragraphs = [p.text for p in doc.paragraphs if p.text]
+    return "\n".join(paragraphs)
+
+def extract_text_from_txt(path: str) -> str:
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read()
+
+def extract_text(path: str) -> str:
+    ext = path.rsplit(".", 1)[1].lower()
+    if ext == "pdf":
+        return extract_text_from_pdf(path)
+    elif ext == "docx":
+        return extract_text_from_docx(path)
+    elif ext == "txt":
+        return extract_text_from_txt(path)
+    else:
+        return ""
+
+# simple metadata extraction
+def find_emails(text: str) -> List[str]:
+    return re.findall(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", text)
+
+def find_phone_numbers(text: str) -> List[str]:
+    # naive phone matcher - matches sequences of 7-15 digits possibly with separators
+    matches = re.findall(r"(?:(?:\+?\d{1,3}[\s-]?)?(?:\d{2,4}[\s-]?){2,4}\d{2,4})", text)
+    # filter obviously short/garbage
+    return [m for m in matches if any(c.isdigit() for c in m) and len(re.sub(r"\D", "", m)) >= 7]
+
+# ---------- Embeddings & similarity ----------
+def get_embedding(text: str) -> List[float]:
+    # Clean / chunk if very large; here we send the whole string (works for reasonable resume size)
+    resp = openai.Embedding.create(model=EMBEDDING_MODEL, input=text)
+    return resp["data"][0]["embedding"]
+
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    if np.linalg.norm(a) == 0 or np.linalg.norm(b) == 0:
+        return 0.0
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+def rank_resumes_by_job(resume_texts: Dict[str, str], job_description: str) -> List[Tuple[str, float, Dict]]:
+    # Compute embeddings
+    job_emb = np.array(get_embedding(job_description))
+    results = []
+    for filename, text in resume_texts.items():
+        emb = np.array(get_embedding(text))
+        score = cosine_similarity(job_emb, emb)
+        metadata = {
+            "emails": find_emails(text),
+            "phones": find_phone_numbers(text),
+            "preview": text[:600].replace("\n", " "),
+        }
+        results.append((filename, score, metadata))
+    # sort desc by score
+    results.sort(key=lambda x: x[1], reverse=True)
+    return results
+
+# ---------- Flask routes & UI ----------
+INDEX_HTML = """
+<!doctype html>
+<title>AI Resume Screening</title>
+<h2>AI-Powered Resume Screening</h2>
+<form method=post enctype=multipart/form-data action="{{ url_for('upload_and_rank') }}">
+  <label>Upload resumes (PDF / DOCX / TXT):</label><br>
+  <input type=file name=resumes multiple required><br><br>
+  <label>Paste Job Description:</label><br>
+  <textarea name=jobdesc rows=10 cols=80 placeholder="Job description, required" required></textarea><br><br>
+  <button type=submit>Upload & Rank</button>
+</form>
+<p style="color:gray;font-size:0.9em">Note: This demo calls the OpenAI Embeddings API for each resume and the job description.</p>
+"""
+
+RESULTS_HTML = """
+<!doctype html>
+<title>Results</title>
+<h2>Ranking Results</h2>
+<p><a href="{{ url_for('index') }}">← Back</a></p>
+<p>Job description preview: <pre style="white-space:pre-wrap;max-height:120px;overflow:auto;">{{ job_preview }}</pre></p>
+<table border=1 cellpadding=6 cellspacing=0>
+<tr><th>Rank</th><th>Filename</th><th>Score</th><th>Emails</th><th>Phones</th><th>Preview</th></tr>
+{% for i, row in enumerate(results) %}
+<tr>
+  <td>{{ i+1 }}</td>
+  <td>{{ row[0] }}</td>
+  <td>{{ "%.4f"|format(row[1]) }}</td>
+  <td>{{ (row[2].emails | join(', ')) if row[2].emails else '-' }}</td>
+  <td>{{ (row[2].phones | join(', ')) if row[2].phones else '-' }}</td>
+  <td><pre style="white-space:pre-wrap;max-width:600px;">{{ row[2].preview }}</pre></td>
+</tr>
+{% endfor %}
+</table>
+"""
+
+@app.route("/", methods=["GET"])
+def index():
+    return render_template_string(INDEX_HTML)
+
+@app.route("/upload", methods=["POST"])
+def upload_and_rank():
+    if "resumes" not in request.files:
+        return "No files uploaded", 400
+    files = request.files.getlist("resumes")
+    jobdesc = request.form.get("jobdesc", "").strip()
+    if not jobdesc:
+        return "Job description required", 400
+
+    resume_texts = {}
+    saved_files = []
+    for f in files:
+        if f and allowed_file(f.filename):
+            filename = secure_filename(f.filename)
+            save_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
+            f.save(save_path)
+            saved_files.append(save_path)
+            text = extract_text(save_path)
+            if not text.strip():
+                text = "(no text extracted)"
+            resume_texts[filename] = text
+
+    # Run ranking (this calls OpenAI for embeddings -- may take a few seconds)
+    try:
+        ranked = rank_resumes_by_job(resume_texts, jobdesc)
+    except Exception as e:
+        return f"Error generating embeddings: {e}", 500
+
+    # Format results for template (embedding metadata included)
+    formatted = []
+    for fn, score, meta in ranked:
+        formatted.append((fn, score, type("X",(object,),{"emails": meta["emails"], "phones": meta["phones"], "preview": meta["preview"]})()))
+
+    return render_template_string(RESULTS_HTML, results=formatted, job_preview=jobdesc[:800])
+
+if _name_ == "_main_":
+    app.run(debug=True)
